@@ -9,17 +9,19 @@ declare(strict_types=1);
 
 namespace Friendica\Content;
 
+use Friendica\Content\Contact\OwnerLink;
 use Friendica\Content\Contact\Repository\ContactByType;
-use Friendica\Content\Post\Entity\PostMedia;
+use Friendica\Content\Contact\Repository\OwnerThreads;
+use Friendica\Content\Contact\Service\OwnerThreadSeen;
 use Friendica\Content\Text\BBCode;
 use Friendica\Content\Text\Plaintext;
 use Friendica\Content\Text\RenderedContent;
+use Friendica\Content\Video\FetchState;
+use Friendica\Content\Video\Repository\Videos;
 use Friendica\Core\Cache\Capability\ICanCache;
 use Friendica\Core\Cache\Enum\Duration;
 use Friendica\Core\L10n;
 use Friendica\Core\Worker;
-use Friendica\Database\Database;
-use Friendica\Database\DBA;
 use Friendica\Model\Contact;
 use Friendica\Model\GServer;
 use Friendica\Model\Item;
@@ -35,19 +37,16 @@ class VideoManager
 {
 	private const CACHE_KEY = 'VideoManager::countNewVideos:';
 
-	// States of the fetching of the latest videos of a channel
-	public const FETCH_NONE    = 0;
-	public const FETCH_QUEUED  = 1;
-	public const FETCH_RUNNING = 2;
-
 	/** @var array[] Channels per user, so that they are only fetched once per request */
 	private array $channels = [];
 
 	public function __construct(
 		private readonly ContactByType $contacts,
-		private readonly GroupManager $groupManager,
+		private readonly OwnerThreads $threads,
+		private readonly OwnerThreadSeen $seen,
+		private readonly OwnerLink $ownerLink,
+		private readonly Videos $videos,
 		private readonly L10n $l10n,
-		private readonly Database $database,
 		private readonly ICanCache $cache,
 		private readonly RenderedContent $renderedContent,
 	) {}
@@ -72,7 +71,7 @@ class VideoManager
 		$channels = $this->contacts->selectForUser($uid, [Contact::TYPE_COMMUNITY], true, true, true, GServer::VIDEO_PLATFORMS);
 		$accounts = array_column($this->contacts->selectForUser($uid, [Contact::TYPE_PERSON], true, true, true, GServer::VIDEO_PLATFORMS), 'pid');
 
-		$ownerIds = array_diff($this->getAccountChannels($uid, $accounts), array_column($channels, 'pid'));
+		$ownerIds = array_diff($this->videos->getAccountChannels($uid, $accounts), array_column($channels, 'pid'));
 
 		$this->channels[$uid] = array_merge($channels, $this->contacts->selectPublicForUser($uid, $ownerIds, [Contact::TYPE_COMMUNITY], GServer::VIDEO_PLATFORMS));
 
@@ -113,30 +112,6 @@ class VideoManager
 	}
 
 	/**
-	 * Fetches the channels in which the given accounts published videos that the user received
-	 *
-	 * @param int   $uid      User id
-	 * @param int[] $accounts Public contact ids of the accounts
-	 *
-	 * @return int[] Public contact ids of the channels
-	 * @throws \Exception
-	 */
-	private function getAccountChannels(int $uid, array $accounts): array
-	{
-		if (empty($accounts)) {
-			return [];
-		}
-
-		// The optimizer otherwise scans all threads of the user instead of the few threads of the accounts
-		return array_map(intval(...), array_column($this->database->toArray($this->database->p(
-			"SELECT DISTINCT `owner-id` FROM `post-thread-user` FORCE INDEX (`author-id_created`)
-				WHERE `author-id` IN (" . implode(', ', array_fill(0, count($accounts), '?')) . ") AND `uid` = ? AND NOT `deleted`",
-			...$accounts,
-			...[$uid],
-		)), 'owner-id'));
-	}
-
-	/**
 	 * Fetches the number of videos, the number of new videos and the date of the newest video per channel
 	 *
 	 * @param int   $uid   User id
@@ -153,7 +128,7 @@ class VideoManager
 
 		$stats = [];
 
-		foreach ($this->groupManager->countThreads($uid, $pcids) as $pcid => $count) {
+		foreach ($this->threads->countThreads($uid, $pcids) as $pcid => $count) {
 			$stats[$pcid] = [
 				'videos' => $count['threads'],
 				'new'    => 0,
@@ -161,22 +136,13 @@ class VideoManager
 			];
 		}
 
-		// Comments and views change the latest activity of the channel, so the date of the newest video is taken from the index
-		$latest = $this->database->p(
-			"SELECT `owner-id`, MAX(`created`) AS `latest` FROM `post-thread-user`
-				WHERE `uid` IN (0, ?) AND `owner-id` IN (" . implode(', ', array_fill(0, count($pcids), '?')) . ")
-				GROUP BY `owner-id`",
-			$uid,
-			...$pcids,
-		);
-		while ($row = $this->database->fetch($latest)) {
-			if (isset($stats[$row['owner-id']])) {
-				$stats[$row['owner-id']]['latest'] = (string) $row['latest'];
+		foreach ($this->videos->getLatestDates($uid, $pcids) as $pcid => $latest) {
+			if (isset($stats[$pcid])) {
+				$stats[$pcid]['latest'] = $latest;
 			}
 		}
-		$this->database->close($latest);
 
-		foreach ($this->groupManager->countUnreadThreadsPerGroup($uid, $pcids, [Item::GRAVITY_PARENT]) as $pcid => $new) {
+		foreach ($this->threads->countUnreadThreads($uid, $pcids, [Item::GRAVITY_PARENT]) as $pcid => $new) {
 			if (isset($stats[$pcid])) {
 				$stats[$pcid]['new'] = $new;
 			}
@@ -203,7 +169,7 @@ class VideoManager
 		}
 
 		$pcids = array_column($this->getList($uid), 'pid');
-		$count = empty($pcids) ? 0 : array_sum($this->groupManager->countUnreadThreadsPerGroup($uid, $pcids, [Item::GRAVITY_PARENT]));
+		$count = empty($pcids) ? 0 : array_sum($this->threads->countUnreadThreads($uid, $pcids, [Item::GRAVITY_PARENT]));
 
 		$this->cache->set(self::CACHE_KEY . $uid, $count, Duration::MINUTE);
 
@@ -238,17 +204,11 @@ class VideoManager
 	 *
 	 * @param int $pcid Public contact id of the channel
 	 *
-	 * @return int One of the FETCH_* constants
 	 * @throws \Exception
 	 */
-	public function getFetchState(int $pcid): int
+	public function getFetchState(int $pcid): FetchState
 	{
-		$task = $this->database->selectFirst('workerqueue', ['pid'], ['command' => 'FetchOutbox', 'parameter' => json_encode([$pcid, 0]), 'done' => false]);
-		if (empty($task)) {
-			return self::FETCH_NONE;
-		}
-
-		return $task['pid'] ? self::FETCH_RUNNING : self::FETCH_QUEUED;
+		return $this->videos->getFetchState($pcid);
 	}
 
 	/**
@@ -260,9 +220,8 @@ class VideoManager
 	 */
 	public function markSeen(int $uid, int $pcid): void
 	{
-		Item::update(['unseen' => false], ["`uid` = ? AND `unseen` AND `parent-uri-id` IN (SELECT `uri-id` FROM `post-thread-user` WHERE `uid` = ? AND `owner-id` = ?)", $uid, $uid, $pcid]);
+		$this->seen->markSeen($uid, [$pcid]);
 		$this->invalidateNewCache($uid);
-		$this->groupManager->invalidateUnreadCache($uid);
 	}
 
 	/**
@@ -274,14 +233,8 @@ class VideoManager
 	 */
 	public function markAllSeen(int $uid, string $host = ''): void
 	{
-		$pcids = array_column($this->getListByHost($uid, $host), 'pid');
-		if (empty($pcids)) {
-			return;
-		}
-
-		Item::update(['unseen' => false], array_merge(["`uid` = ? AND `unseen` AND `parent-uri-id` IN (SELECT `uri-id` FROM `post-thread-user` WHERE `uid` = ? AND `owner-id` IN (" . implode(', ', array_fill(0, count($pcids), '?')) . '))', $uid, $uid], $pcids));
+		$this->seen->markSeen($uid, array_column($this->getListByHost($uid, $host), 'pid'));
 		$this->invalidateNewCache($uid);
-		$this->groupManager->invalidateUnreadCache($uid);
 	}
 
 	/**
@@ -302,106 +255,14 @@ class VideoManager
 			return [];
 		}
 
-		if ($search !== '') {
-			$like         = '%' . addcslashes($search, '\\%_') . '%';
-			$searchSql    = " AND `post-thread-user`.`uri-id` IN (SELECT `uri-id` FROM `post-content` WHERE `title` LIKE ?)";
-			$searchParams = [$like];
-		} else {
-			$searchSql    = '';
-			$searchParams = [];
-		}
-
 		// The unseen videos are only a few, so they are all fetched to know where the seen videos start.
-		$visible = array_keys($this->getUnseenVideos($uid, $pcids, $searchSql, $searchParams));
+		$visible = array_keys($this->videos->getUnseenVideos($uid, $pcids, $search));
 
 		if (count($visible) < $start + $limit) {
-			$visible = $this->addVideos($uid, $pcids, $visible, $start + $limit, $searchSql, $searchParams);
+			$visible = $this->videos->addVideos($uid, $pcids, $visible, $start + $limit, $search);
 		}
 
 		return array_slice($visible, $start, $limit);
-	}
-
-	/**
-	 * Fetches the visible unseen videos of the given channels, the newest first
-	 *
-	 * @param int    $uid          User id
-	 * @param int[]  $pcids        Public contact ids of the channels
-	 * @param string $searchSql    Condition for the title, empty for all videos
-	 * @param array  $searchParams Parameters of the condition
-	 *
-	 * @return int[] Public contact id of the channel keyed by the uri-id of the video
-	 * @throws \Exception
-	 */
-	private function getUnseenVideos(int $uid, array $pcids, string $searchSql, array $searchParams): array
-	{
-		// The join order is forced: The optimizer otherwise starts with all threads of the channels instead of the few unseen posts.
-		$rows = $this->database->toArray($this->database->p(
-			"SELECT `post-thread-user`.`uri-id`, `post-thread-user`.`uid`, `post-thread-user`.`post-user-id`, `post-thread-user`.`author-id`, `post-thread-user`.`owner-id` FROM `post-user`
-				STRAIGHT_JOIN `post-thread-user` ON `post-thread-user`.`uri-id` = `post-user`.`uri-id` AND `post-thread-user`.`uid` = `post-user`.`uid`
-				WHERE `post-user`.`uid` = ? AND `post-user`.`unseen` AND `post-user`.`gravity` = ? AND NOT `post-user`.`hidden` AND NOT `post-user`.`deleted`
-				AND `post-thread-user`.`owner-id` IN (" . implode(', ', array_fill(0, count($pcids), '?')) . ") AND NOT `post-thread-user`.`deleted`" . $searchSql . "
-				ORDER BY `post-thread-user`.`created` DESC, `post-thread-user`.`uri-id` DESC",
-			$uid,
-			Item::GRAVITY_PARENT,
-			...$pcids,
-			...$searchParams,
-		));
-
-		$owners = array_column($rows, 'owner-id', 'uri-id');
-
-		$unseen = [];
-		foreach ($this->groupManager->filterVisibleThreads($uid, $rows) as $uriId) {
-			$unseen[$uriId] = (int) $owners[$uriId];
-		}
-
-		return $unseen;
-	}
-
-	/**
-	 * Adds the newest visible videos of the given channels until the wanted number is reached or there are no more videos
-	 *
-	 * @param int    $uid          User id
-	 * @param int[]  $pcids        Public contact ids of the channels
-	 * @param int[]  $visible      Uri-ids of the videos that are already fetched
-	 * @param int    $wanted       Wanted number of videos
-	 * @param string $searchSql    Condition for the title, empty for all videos
-	 * @param array  $searchParams Parameters of the condition
-	 *
-	 * @return int[] Uri-ids of the videos
-	 * @throws \Exception
-	 */
-	private function addVideos(int $uid, array $pcids, array $visible, int $wanted, string $searchSql, array $searchParams): array
-	{
-		$placeholders = implode(', ', array_fill(0, count($pcids), '?'));
-
-		$size   = $wanted + 5;
-		$offset = 0;
-
-		// Without the index hint the optimizer walks through all threads of the user by creation date, which takes very long when only few of them match.
-		// The page is sorted on the index alone, so only the rows of the page are read from the table. Sorting all rows of the channels needs a random read per row.
-		do {
-			$candidates = $this->database->toArray($this->database->p(
-				"SELECT `post-thread-user`.`uri-id`, `post-thread-user`.`uid`, `post-thread-user`.`post-user-id`, `post-thread-user`.`author-id`, `post-thread-user`.`deleted` FROM
-					(SELECT `uid`, `uri-id`, `created` FROM `post-thread-user` FORCE INDEX (`owner-id_created`) WHERE `uid` IN (0, ?) AND `owner-id` IN (" . $placeholders . ")" . $searchSql . "
-						ORDER BY `created` DESC, `uri-id` DESC LIMIT ? OFFSET ?) AS `page`
-				STRAIGHT_JOIN `post-thread-user` ON `post-thread-user`.`uid` = `page`.`uid` AND `post-thread-user`.`uri-id` = `page`.`uri-id`
-				ORDER BY `page`.`created` DESC, `page`.`uri-id` DESC",
-				$uid,
-				...$pcids,
-				...$searchParams,
-				...[$size, $offset],
-			));
-
-			$complete   = count($candidates) < $size;
-			$candidates = array_filter($candidates, fn (array $candidate): bool => !$candidate['deleted']);
-			$visible    = array_values(array_unique(array_merge($visible, $this->groupManager->filterVisibleThreads($uid, $candidates))));
-
-			$offset += $size;
-
-			$size *= 2;
-		} while (!$complete && count($visible) < $wanted);
-
-		return $visible;
 	}
 
 	/**
@@ -420,20 +281,12 @@ class VideoManager
 			return [];
 		}
 
-		$posts = [];
-
-		$fields = ['uri-id', 'guid', 'title', 'body', 'created', 'owner-id', 'owner-name', 'owner-addr', 'owner-link'];
-		$rows   = Post::selectForUser($uid, $fields, DBA::mergeConditions(["(`uid` = 0 OR (`uid` = ? AND NOT `global`))", $uid], ['uri-id' => $uriIds]));
-		while ($post = Post::fetch($rows)) {
-			$posts[$post['uri-id']] ??= $post;
-		}
-		$this->database->close($rows);
-
-		$previews  = $this->getPreviews($uriIds);
-		$durations = $this->getDurations($uriIds);
-		$unseen    = $this->groupManager->getUnseen($uid, $uriIds);
+		$posts     = $this->videos->getPosts($uid, $uriIds);
+		$previews  = $this->videos->getPreviews($uriIds);
+		$durations = $this->videos->getDurations($uriIds);
+		$unseen    = $this->threads->getUnseen($uid, $uriIds);
 		$counts    = $this->getActivityCounts($uriIds);
-		$comments  = $this->groupManager->getThreadStats($uid, $uriIds, [Item::GRAVITY_COMMENT]);
+		$comments  = $this->threads->getThreadStats($uid, $uriIds, [Item::GRAVITY_COMMENT]);
 
 		$videos = [];
 		foreach ($uriIds as $uriId) {
@@ -445,7 +298,7 @@ class VideoManager
 
 			$videos[] = [
 				'id'           => $uriId,
-				'display'      => $this->groupManager->getPostLink($post['guid'], $backLink),
+				'display'      => $this->ownerLink->getPostLink($post['guid'], $backLink),
 				'thumb'        => isset($previews[$uriId]) ? Post\Media::getPreviewUrlForId($previews[$uriId], Proxy::SIZE_MEDIUM) : '',
 				'duration'     => isset($durations[$uriId]) ? $this->formatDuration($durations[$uriId]) : '',
 				'title'        => $post['title'] ?: Plaintext::shorten(BBCode::toPlaintext($post['body'], false), 100),
@@ -491,50 +344,6 @@ class VideoManager
 	}
 
 	/**
-	 * Fetches the media with a preview picture of the given videos, preferring the video itself over a link preview
-	 *
-	 * @param int[] $uriIds Uri-ids of the videos
-	 *
-	 * @return int[] Id of the post-media entry keyed by the uri-id of the video
-	 * @throws \Exception
-	 */
-	private function getPreviews(array $uriIds): array
-	{
-		$previews = [];
-
-		$condition = DBA::mergeConditions(['uri-id' => $uriIds, 'type' => [PostMedia::TYPE_VIDEO, PostMedia::TYPE_HLS, PostMedia::TYPE_HTML]], ["`preview` IS NOT NULL AND `preview` != ''"]);
-
-		foreach ($this->database->selectToArray('post-media', ['id', 'uri-id', 'type'], $condition) as $media) {
-			if (!isset($previews[$media['uri-id']]) || ((int) $media['type'] !== PostMedia::TYPE_HTML)) {
-				$previews[$media['uri-id']] = (int) $media['id'];
-			}
-		}
-
-		return $previews;
-	}
-
-	/**
-	 * Fetches the duration of the given videos
-	 *
-	 * @param int[] $uriIds Uri-ids of the videos
-	 *
-	 * @return int[] Duration in seconds keyed by the uri-id of the video
-	 * @throws \Exception
-	 */
-	private function getDurations(array $uriIds): array
-	{
-		$durations = [];
-
-		$condition = DBA::mergeConditions(['uri-id' => $uriIds], ["`duration` IS NOT NULL"]);
-
-		foreach ($this->database->selectToArray('post-media', ['uri-id', 'duration'], $condition) as $media) {
-			$durations[$media['uri-id']] = max($durations[$media['uri-id']] ?? 0, (int) $media['duration']);
-		}
-
-		return $durations;
-	}
-
-	/**
 	 * Formats a duration like "39:09" or "1:02:03"
 	 *
 	 * @param int $seconds Duration in seconds
@@ -567,14 +376,14 @@ class VideoManager
 
 		// The unseen videos of all channels are fetched at once, only the channels without unseen videos need a query of their own
 		$unseen = [];
-		foreach ($this->getUnseenVideos($uid, $pcids, '', []) as $uriId => $pcid) {
+		foreach ($this->videos->getUnseenVideos($uid, $pcids) as $uriId => $pcid) {
 			$unseen[$pcid] ??= $uriId;
 		}
 
 		$latest = [];
 
 		foreach ($pcids as $pcid) {
-			$uriIds = isset($unseen[$pcid]) ? [$unseen[$pcid]] : $this->addVideos($uid, [$pcid], [], 1, '', []);
+			$uriIds = isset($unseen[$pcid]) ? [$unseen[$pcid]] : $this->videos->addVideos($uid, [$pcid], [], 1);
 			if (!empty($uriIds)) {
 				$latest[$pcid] = $uriIds[0];
 			}
@@ -618,6 +427,6 @@ class VideoManager
 	 */
 	public function getLink(array $contact): string
 	{
-		return 'videos/channel/' . rawurlencode($this->groupManager->getGroupId($contact));
+		return 'videos/channel/' . rawurlencode($this->ownerLink->getId($contact));
 	}
 }

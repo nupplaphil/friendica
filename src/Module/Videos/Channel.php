@@ -14,6 +14,7 @@ use Friendica\App\BaseURL;
 use Friendica\BaseModule;
 use Friendica\Content\Nav;
 use Friendica\Content\Pager;
+use Friendica\Content\Video\FetchState;
 use Friendica\Content\VideoManager;
 use Friendica\Core\L10n;
 use Friendica\Core\Protocol;
@@ -95,7 +96,7 @@ class Channel extends BaseModule
 		$stats = $this->videoManager->getChannelStats($uid, [$pcid])[$pcid] ?? ['videos' => 0, 'new' => 0];
 
 		$canFetch   = $this->canFetch($contact, $uid);
-		$fetchState = $canFetch ? $this->videoManager->getFetchState($pcid) : VideoManager::FETCH_NONE;
+		$fetchState = $canFetch ? $this->videoManager->getFetchState($pcid) : FetchState::None;
 
 		$search = trim($request['search'] ?? '');
 		$pager  = new Pager($this->l10n, $this->args->getQueryString(), self::VIDEOS);
@@ -112,9 +113,9 @@ class Channel extends BaseModule
 			'$follow'      => 'contact/follow?binurl=' . bin2hex((string) $contact['url']),
 			'$fetch'       => $canFetch ? $this->t('Fetch latest videos') : '',
 			'$fetch_state' => match ($fetchState) {
-				VideoManager::FETCH_QUEUED  => $this->t('Fetching of the latest videos is requested'),
-				VideoManager::FETCH_RUNNING => $this->t('The latest videos are being fetched'),
-				default                     => '',
+				FetchState::Queued  => $this->t('Fetching of the latest videos is requested'),
+				FetchState::Running => $this->t('The latest videos are being fetched'),
+				default             => '',
 			},
 			'$mark_seen'   => $this->t('Mark all as seen'),
 			'$form_token'  => self::getFormSecurityToken('videos_channel'),

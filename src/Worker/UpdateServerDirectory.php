@@ -19,9 +19,6 @@ class UpdateServerDirectory
 	// Platforms that provide a list of their groups
 	public const GROUP_PLATFORMS = ['lemmy', 'piefed', 'nodebb'];
 
-	// Platforms that provide a list of their video channels
-	public const VIDEO_PLATFORMS = ['peertube'];
-
 	/**
 	 * Query the given server for their users
 	 *
@@ -30,7 +27,7 @@ class UpdateServerDirectory
 	public static function execute(array $gserver)
 	{
 		// Groups and video channels are only queried on demand, so this doesn't depend on the discovery setting
-		if (in_array($gserver['platform'] ?? '', array_merge(self::GROUP_PLATFORMS, self::VIDEO_PLATFORMS))) {
+		if (in_array($gserver['platform'] ?? '', array_merge(self::GROUP_PLATFORMS, GServer::VIDEO_PLATFORMS))) {
 			self::discoverGroups($gserver);
 			return;
 		}
